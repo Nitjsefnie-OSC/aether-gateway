@@ -4,6 +4,7 @@
 # checkout pinned to ${{ inputs.target_ref }}, and the inserted
 # Provenance step; job-level concurrency is dropped):
 #   - forced
+#   - no-dns
 # DELIBERATELY EXCLUDED (loud):
 #   - none
 
@@ -64,7 +65,7 @@ jobs:
         # Random parts that put all 12, and all 20, sessions into one arm.
         sed -i 's/String run = UUID.*/String run = "0000001e";/' $steps/ShadowAndPromptAbSteps.java
         sed -i 's/String run = UUID.*/String run = "0007bcf7";/' $steps/AbSplitSteps.java
-        sed -i 's/systemProperty("aether.acceptance.mode", "lite")/&\n    systemProperty("cucumber.filter.name", "per-minute limit|between two prompt versions|between both arms|compares the arms")/' gateway-acceptance-tests/build.gradle.kts
+        sed -i 's/systemProperty("aether.acceptance.mode", "lite")/&\n    systemProperty("cucumber.filter.name", ".*(per-minute limit|between two prompt versions|between both arms|compares the arms).*")/' gateway-acceptance-tests/build.gradle.kts
         git diff -U0 | cat
     - name: Interrupted calls
       if: always()
@@ -75,6 +76,56 @@ jobs:
       run: ./gradlew :gateway-acceptance-tests:acceptanceTestLite --continue
     - name: Results
       if: always()
-      run: grep -hoE '<testsuite [^>]*|<testcase [^>]*|<failure message="[^"]{0,200}'
-        aether-spring-boot-starter/build/test-results/test/*UpstreamTimeoutsTest.xml
-        gateway-acceptance-tests/build/test-results/acceptanceTestLite/*.xml
+      run: |
+        python3 - <<'P'
+        import glob, xml.etree.ElementTree as E
+        for f in glob.glob('*/build/test-results/test/*UpstreamTimeoutsTest.xml') + glob.glob('*/build/test-results/acceptanceTestLite/*.xml'):
+            for c in E.parse(f).getroot().iter('testcase'):
+                if c.find('skipped') is None:
+                    bad = c.find('failure')
+                    print('failed' if bad is not None else 'passed', '|', c.get('name'), '|', c.get('time'), '|', ' '.join((bad.get('message') or '').split())[:200] if bad is not None else '')
+        P
+  no-dns:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+        - before
+        - after
+    defaults:
+      run:
+        working-directory: aether-gateway
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.target_ref }}
+        fetch-depth: 2
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git -c safe.directory='*' rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: gradle/actions/setup-gradle@v4
+    - if: matrix.tests == 'before'
+      run: git checkout HEAD~1 -- .
+    - run: ./gradlew :gateway-router:test --tests '*RoutingPolicyRepositoryTest'
+    - name: Router tests while no name resolves
+      run: |
+        ./gradlew --stop
+        sudo cp -P /etc/resolv.conf /etc/resolv.conf.kept
+        trap 'sudo mv -f /etc/resolv.conf.kept /etc/resolv.conf' EXIT
+        sudo rm /etc/resolv.conf
+        echo 'nameserver 127.0.0.9' | sudo tee /etc/resolv.conf
+        if getent hosts api.groq.com; then exit 1; fi
+        ./gradlew --offline :gateway-router:test --rerun --continue
