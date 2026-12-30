@@ -1,0 +1,70 @@
+name: OSC router tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+      tests:
+        description: 'Test class pattern of gateway-router'
+        required: true
+        type: string
+      times:
+        description: 'How often'
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+jobs:
+  unit-tests:
+    name: Router tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aether-gateway
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.target_ref }}
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git -c safe.directory='*' rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: |
+          21
+          25
+    - uses: gradle/actions/setup-gradle@v4
+    - name: The chosen tests
+      env:
+        TESTS: ${{ inputs.tests }}
+        TIMES: ${{ inputs.times }}
+      run: |
+        ./gradlew :gateway-router:testClasses
+        for n in $(seq "$TIMES"); do
+          echo "run $n"
+          ./gradlew :gateway-router:test --rerun --tests "$TESTS"
+        done
+    - name: Upload test reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: unit-test-reports
+        retention-days: 7
+        path: |
+          aether-gateway/**/build/reports/tests/test/**
+          aether-gateway/**/build/test-results/test/**
+          aether-gateway/**/build/reports/tests/testJava21/**
+          aether-gateway/**/build/test-results/testJava21/**
