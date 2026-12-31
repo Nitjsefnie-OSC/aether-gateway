@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 /**
  * The forms each provider has of its own for a failure that arrives
@@ -391,7 +392,7 @@ class ProviderFailureFormsTest {
 
     @Test
     void aStreamIsCompleteOnceItGaveAFinishReasonEvenWithoutItsClosingEvent() throws IOException {
-        assertComplete(stream("openai", sse("{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"length\"}]}")), "length");
+        assertSaysHi(stream("openai", sse("{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"length\"}]}")), "length");
         assertComplete(stream("anthropic", sse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}")), "length");
         assertComplete(stream("bedrock-converse", frames(EventStreamFrames.event("messageStop", "{\"stopReason\":\"max_tokens\"}"))), "length");
     }
@@ -429,7 +430,7 @@ class ProviderFailureFormsTest {
 
                 """));
 
-        assertComplete(streamed, "stop");
+        assertSaysHi(streamed, "stop");
     }
 
     private static void assertComplete(Streamed streamed, String finishReason) {
@@ -438,6 +439,12 @@ class ProviderFailureFormsTest {
             assertThat(chunk.last()).isTrue();
             assertThat(chunk.finishReason()).isEqualTo(finishReason);
         });
+    }
+
+    private static void assertSaysHi(Streamed streamed, String finishReason) {
+        assertThat(streamed.failure()).isNull();
+        assertThat(streamed.chunks()).extracting(StreamChunk::deltaContent, StreamChunk::last, StreamChunk::finishReason)
+                .containsExactly(tuple("Hi", false, null), tuple("", true, finishReason));
     }
 
     private static void assertFiltered(UpstreamFailure failure, String category) {
