@@ -57,7 +57,7 @@ version of their own.
    pass a failure on after those, so a lost connection does not overtake them.
    Of a reader that is further behind it still takes the rest: the bound is the
    price of not letting memory grow with a slow reader. Content is never held
-   back with a Gemini finish reason, only the end of the answer is. An
+   back with a finish reason, only the end of the answer is. An
    OpenAI-compatible server that gives a finish reason, never sends `[DONE]` and
    stays connected ends in a timeout. A stream that merely stops is
    `provider_connection_lost`, as the adapters report it, whatever adapter it

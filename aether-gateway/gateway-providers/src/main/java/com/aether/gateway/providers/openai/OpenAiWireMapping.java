@@ -196,10 +196,12 @@ public final class OpenAiWireMapping {
     /**
      * With {@code stream_options.include_usage}, the server follows the
      * finish chunk with one more chunk carrying {@code usage} and empty
-     * {@code choices}. The finish chunk is therefore held back until the
-     * stream ends, so it can still be the last chunk and carry that usage;
-     * the usage-only chunk itself is never relayed. An answer the content
-     * filter blocked fails at the end too, with the usage reported for it.
+     * {@code choices}. The finish reason therefore waits for the end of
+     * the stream, or for the failure that ends it, and goes out in an
+     * empty last chunk with that usage; the usage-only chunk itself is
+     * never relayed. Content that comes with the finish reason is passed
+     * on at once. An answer the content filter blocked fails at the end
+     * too, with the usage reported for it.
      */
     public static Flux<ProviderResponse.StreamChunk> toStreamChunks(Flux<WireStreamChunkResponse> wireChunks, String responseId) {
         return toStreamChunks(wireChunks, responseId, () -> false);
@@ -208,7 +210,7 @@ public final class OpenAiWireMapping {
     private static Flux<ProviderResponse.StreamChunk> toStreamChunks(
             Flux<WireStreamChunkResponse> wireChunks, String responseId, BooleanSupplier saidDone) {
         AtomicInteger index = new AtomicInteger(0);
-        AtomicReference<ProviderResponse.StreamChunk> heldFinish = new AtomicReference<>();
+        AtomicReference<String> finishReason = new AtomicReference<>();
         AtomicReference<Usage> usage = new AtomicReference<>();
         AtomicReference<UpstreamFailure> block = new AtomicReference<>();
         ToolCallNumbering numbering = new ToolCallNumbering();
@@ -227,30 +229,29 @@ public final class OpenAiWireMapping {
             if (block.get() != null) {
                 return;
             }
-            var chunk = toStreamChunk(choice, responseId, index.getAndIncrement(), numbering);
-            if (chunk.last()) {
-                heldFinish.set(chunk);
-            } else {
-                sink.next(chunk);
+            var chunk = toStreamChunk(choice, responseId, index.get(), numbering);
+            if (choice.finishReason() != null) {
+                finishReason.set(choice.finishReason());
+                if (chunk.deltaContent().isEmpty() && chunk.toolCallDeltas().isEmpty()) {
+                    return;
+                }
             }
+            index.incrementAndGet();
+            sink.next(chunk);
         });
+        Supplier<ProviderResponse.StreamChunk> ending = () ->
+                new ProviderResponse.StreamChunk(responseId, index.get(), "", true, List.of(), finishReason.get(), usage.get());
         Supplier<ProviderStreamException> blocked = () -> block.get().withUsage(Optional.ofNullable(usage.get())).asStreamException();
         return relayed
                 .concatWith(Mono.defer(() -> block.get() == null ? Mono.empty() : Mono.error(blocked.get())))
                 .onErrorMap(failure -> block.get() != null, failure -> blocked.get())
-                .concatWith(Mono.fromSupplier(() -> withUsage(
-                        heldFinish.get() == null && saidDone.getAsBoolean() && index.get() > 0
-                                ? new ProviderResponse.StreamChunk(responseId, index.get(), "", true)
-                                : heldFinish.get(),
-                        usage.get())));
-    }
-
-    private static ProviderResponse.StreamChunk withUsage(ProviderResponse.StreamChunk chunk, Usage usage) {
-        if (chunk == null) {
-            return null;
-        }
-        return new ProviderResponse.StreamChunk(
-                chunk.id(), chunk.index(), chunk.deltaContent(), chunk.last(), chunk.toolCallDeltas(), chunk.finishReason(), usage);
+                .concatWith(Mono.defer(() -> finishReason.get() != null || saidDone.getAsBoolean() && index.get() > 0
+                        ? Mono.just(ending.get())
+                        : Mono.empty()))
+                // With nothing passed on yet, the failure comes alone, so that another provider can still answer.
+                .onErrorResume(failure -> block.get() == null && finishReason.get() != null && index.get() > 0
+                        ? Flux.concat(Mono.just(ending.get()), Mono.error(failure))
+                        : Mono.error(failure));
     }
 
     private static ProviderResponse.StreamChunk toStreamChunk(WireStreamChoice choice, String responseId, int index, ToolCallNumbering numbering) {
@@ -260,8 +261,7 @@ public final class OpenAiWireMapping {
                 .map(OpenAiWireMapping::toToolCallDelta)
                 .map(numbering::numbered)
                 .toList();
-        return new ProviderResponse.StreamChunk(
-                responseId, index, content, choice.finishReason() != null, toolCallDeltas, choice.finishReason());
+        return new ProviderResponse.StreamChunk(responseId, index, content, false, toolCallDeltas, null);
     }
 
     /** Some compatible servers send no index; {@link ToolCallNumbering} then tells the calls apart by their ids. */
